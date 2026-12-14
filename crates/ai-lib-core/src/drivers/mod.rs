@@ -227,6 +227,14 @@ impl ProviderDriver for OpenAiDriver {
                     }
                 };
                 let mut obj = serde_json::json!({ "role": role, "content": content });
+                if matches!(m.role, crate::types::message::MessageRole::Assistant) {
+                    if let Some(ref tcs) = m.assistant_tool_calls {
+                        obj["tool_calls"] = serde_json::Value::Array(tcs.clone());
+                        if matches!(&obj["content"], Value::String(s) if s.is_empty()) {
+                            obj["content"] = Value::Null;
+                        }
+                    }
+                }
                 // OpenAI API requires tool_call_id for role "tool"
                 if matches!(m.role, crate::types::message::MessageRole::Tool) {
                     if let Some(ref id) = m.tool_call_id {
@@ -380,6 +388,37 @@ mod tests {
         assert!(req.stream);
         assert_eq!(req.body["model"], "gpt-4");
         assert_eq!(req.body["temperature"], 0.7);
+    }
+
+    #[test]
+    fn openai_driver_build_request_native_tool_turn() {
+        let driver = OpenAiDriver::new("openai", vec![Capability::Text]);
+        let messages = vec![
+            Message::user("run uname -n"),
+            Message::assistant_with_tool_calls(
+                None,
+                vec![serde_json::json!({
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "arguments": r#"{"command":"uname -n"}"#
+                    }
+                })],
+            ),
+            Message::tool("call_abc", "alex-host"),
+            Message::user("say hostname in one line"),
+        ];
+        let req = driver
+            .build_request(&messages, "gpt-4", None, None, false, None)
+            .unwrap();
+        let wire = &req.body["messages"];
+        assert_eq!(wire[1]["role"], "assistant");
+        assert!(wire[1]["tool_calls"].is_array());
+        assert_eq!(wire[1]["content"], serde_json::Value::Null);
+        assert_eq!(wire[2]["role"], "tool");
+        assert_eq!(wire[2]["tool_call_id"], "call_abc");
+        assert_eq!(wire[2]["content"], "alex-host");
     }
 
     #[test]
