@@ -12,6 +12,9 @@ pub struct Message {
     /// Required when role is Tool (OpenAI API: tool_call_id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// OpenAI-compatible `tool_calls` on assistant turns (outbound wire encoding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 impl Message {
@@ -20,6 +23,7 @@ impl Message {
             role: MessageRole::System,
             content: MessageContent::Text(text.into()),
             tool_call_id: None,
+            assistant_tool_calls: None,
         }
     }
 
@@ -28,6 +32,7 @@ impl Message {
             role: MessageRole::User,
             content: MessageContent::Text(text.into()),
             tool_call_id: None,
+            assistant_tool_calls: None,
         }
     }
 
@@ -36,6 +41,20 @@ impl Message {
             role: MessageRole::Assistant,
             content: MessageContent::Text(text.into()),
             tool_call_id: None,
+            assistant_tool_calls: None,
+        }
+    }
+
+    /// Assistant turn that invoked tools (OpenAI `message.tool_calls` on the wire).
+    pub fn assistant_with_tool_calls(
+        content: Option<String>,
+        tool_calls: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: MessageContent::Text(content.unwrap_or_default()),
+            tool_call_id: None,
+            assistant_tool_calls: Some(tool_calls),
         }
     }
 
@@ -47,6 +66,7 @@ impl Message {
             role: MessageRole::Tool,
             content: MessageContent::Text(content.into()),
             tool_call_id: Some(tool_call_id.into()),
+            assistant_tool_calls: None,
         }
     }
 
@@ -55,6 +75,7 @@ impl Message {
             role,
             content,
             tool_call_id: None,
+            assistant_tool_calls: None,
         }
     }
 

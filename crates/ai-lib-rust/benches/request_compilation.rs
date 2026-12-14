@@ -68,6 +68,7 @@ fn create_simple_request() -> UnifiedRequest {
             role: MessageRole::User,
             content: MessageContent::Text("Hello, world!".to_string()),
             tool_call_id: None,
+            assistant_tool_calls: None,
         }],
         temperature: Some(0.7),
         max_tokens: Some(1000),
@@ -113,11 +114,13 @@ fn create_complex_request() -> UnifiedRequest {
                     "You are a helpful assistant that can check the weather.".to_string(),
                 ),
                 tool_call_id: None,
+                assistant_tool_calls: None,
             },
             Message {
                 role: MessageRole::User,
                 content: MessageContent::Text("What is the weather like in Tokyo?".to_string()),
                 tool_call_id: None,
+                assistant_tool_calls: None,
             },
         ],
         temperature: Some(0.7),
@@ -136,6 +139,7 @@ fn create_long_conversation() -> UnifiedRequest {
         role: MessageRole::System,
         content: MessageContent::Text("You are a helpful assistant.".to_string()),
         tool_call_id: None,
+        assistant_tool_calls: None,
     }];
 
     for i in 0..50 {
@@ -143,11 +147,13 @@ fn create_long_conversation() -> UnifiedRequest {
             role: MessageRole::User,
             content: MessageContent::Text(format!("User message number {}", i)),
             tool_call_id: None,
+            assistant_tool_calls: None,
         });
         messages.push(Message {
             role: MessageRole::Assistant,
             content: MessageContent::Text(format!("Assistant response number {}", i)),
             tool_call_id: None,
+            assistant_tool_calls: None,
         });
     }
 
@@ -208,6 +214,7 @@ fn bench_message_serialization(c: &mut Criterion) {
             },
             content: MessageContent::Text(format!("Message content number {}", i)),
             tool_call_id: None,
+            assistant_tool_calls: None,
         })
         .collect();
 
