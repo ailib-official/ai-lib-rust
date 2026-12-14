@@ -141,6 +141,57 @@ impl AiClient {
                 }
             }
         }
+
+        if response.tool_calls.is_empty() {
+            response.tool_calls = Self::parse_openai_nonstream_tool_calls(json);
+        }
+    }
+
+    /// OpenAI-compatible `choices[0].message.tool_calls` (NIM Nemotron 3 Ultra often
+    /// returns `finish_reason: tool_calls` with empty `content` on non-streaming JSON).
+    pub(crate) fn parse_openai_nonstream_tool_calls(
+        json: &serde_json::Value,
+    ) -> Vec<crate::types::tool::ToolCall> {
+        let Some(arr) = json
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(|v| v.as_array())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for tc in arr {
+            let id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let func = tc.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = func
+                .and_then(|f| f.get("arguments"))
+                .map(|raw| {
+                    if let Some(s) = raw.as_str() {
+                        serde_json::from_str(s)
+                            .unwrap_or_else(|_| serde_json::Value::String(s.to_string()))
+                    } else {
+                        raw.clone()
+                    }
+                })
+                .unwrap_or_else(|| serde_json::json!({}));
+            out.push(crate::types::tool::ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+        out
     }
     /// Start a streaming request and return the event stream.
     ///
@@ -591,5 +642,35 @@ impl AiClient {
         };
 
         Ok((response, stats))
+    }
+}
+
+#[cfg(test)]
+mod nonstream_tool_tests {
+    use super::AiClient;
+    use serde_json::json;
+
+    #[test]
+    fn parse_openai_nonstream_tool_calls_nim_shape() {
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": "{\"command\": \"uname -n\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let calls = AiClient::parse_openai_nonstream_tool_calls(&body);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments["command"], "uname -n");
     }
 }
