@@ -185,6 +185,28 @@ impl ProtocolManifest {
         use crate::utils::PathMapper;
 
         let mut provider_request = serde_json::json!({});
+        let openai_chat = self.response_format.as_deref() == Some("openai_style")
+            || self
+                .streaming
+                .as_ref()
+                .and_then(|streaming| streaming.decoder.as_ref())
+                .and_then(|decoder| decoder.strategy.as_deref())
+                == Some("openai_chat");
+        // V2 declares the wire dialect and native tool capability without the
+        // legacy v1 field mappings. Honor explicit mappings before dialect defaults.
+        let implicit_native_tool_mapping = openai_chat
+            && self.protocol_version.starts_with("2.")
+            && self
+                .tool_calling()
+                .and_then(|policy| policy.pointer("/native/supported"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        let tool_parameter = |name| {
+            self.parameter_mappings
+                .get(name)
+                .map(String::as_str)
+                .or_else(|| implicit_native_tool_mapping.then_some(name))
+        };
 
         // Model is required for most OpenAI-compatible APIs
         let model_path = self
@@ -245,7 +267,12 @@ impl ProtocolManifest {
             .unwrap_or("messages");
         let mut messages: Vec<serde_json::Value> = Vec::with_capacity(request.messages.len());
         for m in &request.messages {
-            messages.push(serde_json::to_value(m).map_err(|e| {
+            let wire = if openai_chat {
+                crate::drivers::openai_chat_message(m)
+            } else {
+                serde_json::to_value(m)
+            };
+            messages.push(wire.map_err(|e| {
                 ProtocolError::ValidationError(format!("Failed to serialize message: {}", e))
             })?);
         }
@@ -258,7 +285,7 @@ impl ProtocolManifest {
 
         // Map tools if present
         if let Some(tools) = &request.tools {
-            if let Some(mapped) = self.parameter_mappings.get("tools") {
+            if let Some(mapped) = tool_parameter("tools") {
                 let mut tools_value: Vec<serde_json::Value> = Vec::with_capacity(tools.len());
                 for t in tools {
                     tools_value.push(serde_json::to_value(t).map_err(|e| {
@@ -281,7 +308,7 @@ impl ProtocolManifest {
 
         // Map tool_choice if present
         if let Some(tool_choice) = &request.tool_choice {
-            if let Some(mapped) = self.parameter_mappings.get("tool_choice") {
+            if let Some(mapped) = tool_parameter("tool_choice") {
                 PathMapper::set_path(&mut provider_request, mapped, tool_choice.clone()).map_err(
                     |e| ProtocolError::ValidationError(format!("Failed to set tool_choice: {}", e)),
                 )?;
@@ -309,5 +336,96 @@ impl ProtocolManifest {
         );
 
         Ok(provider_request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        message::Message,
+        tool::{FunctionDefinition, ToolDefinition},
+    };
+    use serde_json::json;
+
+    fn chat_manifest(decoder_strategy: &str, native: bool) -> ProtocolManifest {
+        serde_json::from_value(json!({
+            "id": "test-provider",
+            "protocol_version": "2.0",
+            "endpoint": {"base_url": "https://example.com"},
+            "status": "stable",
+            "category": "ai_provider",
+            "official_url": "https://example.com",
+            "support_contact": "https://example.com",
+            "capabilities": {
+                "required": ["text", "streaming", "tools"],
+                "tool_calling": {"native": {"supported": native}}
+            },
+            "streaming": {"decoder": {"format": "sse", "strategy": decoder_strategy}}
+        }))
+        .unwrap()
+    }
+
+    fn tool_exchange() -> UnifiedRequest {
+        UnifiedRequest {
+            model: "test-model".into(),
+            operation: "chat".into(),
+            tools: Some(vec![ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionDefinition {
+                    name: "lookup".into(),
+                    description: None,
+                    parameters: Some(json!({"type": "object"})),
+                },
+            }]),
+            tool_choice: Some(json!("auto")),
+            messages: vec![
+                Message::assistant_with_tool_calls(
+                    None,
+                    vec![json!({
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}
+                    })],
+                ),
+                Message::tool("call_1", "fixture result"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn openai_chat_manifest_compiles_native_definitions_and_paired_history() {
+        let body = chat_manifest("openai_chat", true)
+            .compile_request(&tool_exchange())
+            .unwrap();
+        assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "call_1");
+        assert!(body["messages"][0].get("assistant_tool_calls").is_none());
+        assert!(body["messages"][0]["content"].is_null());
+        assert_eq!(body["messages"][1]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn tool_defaults_require_openai_wire_and_native_capability() {
+        for manifest in [
+            chat_manifest("openai_chat", false),
+            chat_manifest("anthropic_event_stream", true),
+        ] {
+            let body = manifest.compile_request(&tool_exchange()).unwrap();
+            assert!(body.get("tools").is_none());
+            assert!(body.get("tool_choice").is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_tool_mapping_wins_over_wire_default() {
+        let mut manifest = chat_manifest("openai_chat", true);
+        manifest
+            .parameter_mappings
+            .insert("tools".into(), "custom.tools".into());
+        let body = manifest.compile_request(&tool_exchange()).unwrap();
+        assert_eq!(body["custom"]["tools"][0]["function"]["name"], "lookup");
+        assert!(body.get("tools").is_none());
     }
 }
