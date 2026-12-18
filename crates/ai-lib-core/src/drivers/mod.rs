@@ -185,6 +185,33 @@ fn parse_openai_usage_value(u: &Value) -> UsageInfo {
     }
 }
 
+/// Encode a unified message for the OpenAI-compatible chat wire format.
+pub(crate) fn openai_chat_message(message: &Message) -> Result<Value, serde_json::Error> {
+    use crate::types::message::MessageRole;
+
+    let mut wire = serde_json::json!({
+        "role": serde_json::to_value(&message.role)?,
+        "content": serde_json::to_value(&message.content)?,
+    });
+    match message.role {
+        MessageRole::Assistant => {
+            if let Some(calls) = &message.assistant_tool_calls {
+                wire["tool_calls"] = Value::Array(calls.clone());
+                if wire["content"].as_str() == Some("") {
+                    wire["content"] = Value::Null;
+                }
+            }
+        }
+        MessageRole::Tool => {
+            if let Some(id) = &message.tool_call_id {
+                wire["tool_call_id"] = Value::String(id.clone());
+            }
+        }
+        _ => {}
+    }
+    Ok(wire)
+}
+
 #[async_trait]
 impl ProviderDriver for OpenAiDriver {
     fn provider_id(&self) -> &str {
@@ -216,34 +243,15 @@ impl ProviderDriver for OpenAiDriver {
             }
         }
 
-        let oai_messages: Vec<Value> = messages
+        let oai_messages = messages
             .iter()
-            .map(|m| {
-                let role = serde_json::to_value(&m.role).unwrap_or(Value::String("user".into()));
-                let content = match &m.content {
-                    MessageContent::Text(s) => Value::String(s.clone()),
-                    MessageContent::Blocks(_) => {
-                        serde_json::to_value(&m.content).unwrap_or(Value::Null)
-                    }
-                };
-                let mut obj = serde_json::json!({ "role": role, "content": content });
-                if matches!(m.role, crate::types::message::MessageRole::Assistant) {
-                    if let Some(ref tcs) = m.assistant_tool_calls {
-                        obj["tool_calls"] = serde_json::Value::Array(tcs.clone());
-                        if matches!(&obj["content"], Value::String(s) if s.is_empty()) {
-                            obj["content"] = Value::Null;
-                        }
-                    }
-                }
-                // OpenAI API requires tool_call_id for role "tool"
-                if matches!(m.role, crate::types::message::MessageRole::Tool) {
-                    if let Some(ref id) = m.tool_call_id {
-                        obj["tool_call_id"] = Value::String(id.clone());
-                    }
-                }
-                obj
-            })
-            .collect();
+            .map(openai_chat_message)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                Error::Protocol(ProtocolError::ValidationError(format!(
+                    "Failed to serialize OpenAI chat message: {error}"
+                )))
+            })?;
 
         let mut body = serde_json::json!({
             "model": model,
